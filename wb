@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+# --- Mac から作業台を起動・操作する（README.md「使い方」）---
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$root"
+
+network=sqlserver-workbench
+db_image=sqlserver-workbench-sqlserver:local
+db_volume=sqlserver-workbench-data
+
+say() { printf '[wb] %s\n' "$*" >&2; }
+die() { say "$*"; exit 1; }
+
+usage() {
+  cat >&2 <<'USAGE'
+使い方: ./wb <操作> [引数]
+  SQL Server
+    up                   SQL Server を起こし、データベース（LAB_SQL_DATABASE）が無ければ作る
+    down                 R・Python・SQL Server を止める（データは残る）
+    status               動いているものと、データのボリュームを見る
+    destroy --yes        SQL Server のデータを消す（元に戻せない）
+    sql [SQL のファイル]   sqlcmd で SQL を流す（ファイルを省くと対話。ファイルは sql/ の下だけ）
+    sql-password         GUI 接続用に、起動中の SQL Server の sa パスワードを表示する
+    sample               見本のデータ（データベース OdbcLab）を登録する
+  R と Python
+    image <tar>          tar を Docker に読み込み、イメージの名前を出す
+    driver <プラットフォーム>  ODBC ドライバー一式を mounts/odbc-driver/ に作る（linux/arm64 か linux/amd64）
+    r | python           RStudio Server・JupyterLab を起こす
+    r-run <スクリプト> [引数...]       R のスクリプトを Rscript で走らせる（パスは R のプロジェクトの根から）
+    python-run <スクリプト> [引数...]  Python のスクリプトを python3 で走らせる（パスは Python のプロジェクトの根から）
+    r-quarto | python-quarto         見本を登録・切り出しし、Quarto の HTML を保存する
+USAGE
+  exit 2
+}
+
+# --- 環境変数に無い設定を .env から読み込む（README.md「準備」）---
+load_env() {
+  local file="$root/.env" line key value n=0
+  [ -f "$file" ] || return 0
+  # .env の値をシェルで評価しないよう、1 行ずつ読み取る。
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"
+    case "$line" in '' | '#'*) continue ;; esac
+    line="${line#export }"
+    key="${line%%=*}"
+    [ "$key" != "$line" ] || die ".env の ${n} 行目が「名前=値」の形ではありません。"
+    case "$key" in '' | [0-9]* | *[!A-Za-z0-9_]*) die ".env の ${n} 行目の名前が正しくありません。" ;; esac
+    value="${line#*=}"
+    case "$value" in
+      \"*\") value="${value#\"}"; value="${value%\"}" ;;
+      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+    [ -n "$value" ] || continue
+    printenv "$key" >/dev/null 2>&1 || export "$key=$value"
+  done <"$file"
+}
+
+# --- ポート・データベース・照合順序の既定値を入れる（contract/connection.yaml・compose.yaml）---
+set_defaults() {
+  export LAB_SQL_PORT="${LAB_SQL_PORT:-11435}"
+  export LAB_SQL_DATABASE="${LAB_SQL_DATABASE:-Workbench}"
+  export LAB_SQL_COLLATION="${LAB_SQL_COLLATION:-Japanese_XJIS_140_CI_AS_UTF8}"
+  export LAB_RSTUDIO_PORT="${LAB_RSTUDIO_PORT:-18788}"
+  export LAB_JUPYTER_PORT="${LAB_JUPYTER_PORT:-18889}"
+}
+
+compose_db() { docker compose -f "$root/sqlserver/compose.yaml" "$@"; }
+compose_r() { docker compose -f "$root/sqlserver_workbench_r/compose.yaml" "$@"; }
+compose_python() { docker compose -f "$root/sqlserver_workbench_python/compose.yaml" "$@"; }
+
+ensure_network() {
+  docker network inspect "$network" >/dev/null 2>&1 || docker network create "$network" >/dev/null
+}
+
+db_running() { [ -n "$(compose_db ps -q --status running sqlserver 2>/dev/null)" ]; }
+need_db() { db_running || die "SQL Server が動いていません。先に ./wb up を走らせてください。"; }
+
+need_eula() {
+  [ "${LAB_ACCEPT_EULA:-}" = Y ] ||
+    die "SQL Server と Microsoft ODBC Driver の使用条件に同意したら、.env に LAB_ACCEPT_EULA=Y を書いてください。"
+}
+
+# --- SQL に埋め込むデータベース名と照合順序を検査する（英数字と下線のみ）---
+check_word() {
+  case "$2" in '' | *[!A-Za-z0-9_]*) die "$1 は英数字と下線だけにしてください。" ;; esac
+}
+
+# --- sa パスワードをデータと同じボリュームに保存する。同時起動はロックで調整する（README.md「SQL Server を起こす・止める」）---
+sql_password_script='
+  umask 077
+  state=/var/opt/mssql
+  file="$state/.workbench-sa-password"
+  exec 9< "$state"
+  flock -x 9
+  case "$1" in
+    load)
+      if [ -s "$file" ]; then
+        cat "$file"
+        exit
+      fi
+      if [ -f "$state/data/master.mdf" ]; then
+        echo "[wb] 既存データの sa パスワードを LAB_SQL_PASSWORD に設定して、一度 ./wb up を実行してください。" >&2
+        exit 1
+      fi
+      random=$(od -An -N24 -tx1 /dev/urandom | tr -d " \n")
+      [ "${#random}" -eq 48 ]
+      password="Aa1!$random"
+      ;;
+    save)
+      password="${MSSQL_SA_PASSWORD:?}"
+      ;;
+  esac
+  mkdir -p "$state/_tmp"
+  tmp=$(mktemp "$state/_tmp/sa-password.XXXXXX")
+  trap "rm -f \"\$tmp\"" EXIT
+  printf "%s\n" "$password" > "$tmp"
+  mv -f "$tmp" "$file"
+  if [ "$1" = load ]; then cat "$file"; fi
+'
+
+active_sql_password() {
+  compose_db exec -T sqlserver printenv MSSQL_SA_PASSWORD
+}
+
+local_sql_server() {
+  [ "${LAB_SQL_SERVER:-tcp:sqlserver,1433}" = tcp:sqlserver,1433 ]
+}
+
+# --- 作業台の SQL Server に接続するときだけ、起動中の sa パスワードを補う（README.md「注意」）---
+set_analysis_password() {
+  if local_sql_server && [ -z "${LAB_SQL_PASSWORD:-}" ] && db_running; then
+    LAB_SQL_PASSWORD="$(active_sql_password)" || die "起動中の SQL Server の接続設定を取得できませんでした。"
+    export LAB_SQL_PASSWORD
+  fi
+}
+
+# --- コンテナ内の sqlcmd にパスワードを環境変数で渡す（README.md「SQL のファイルを流す」）---
+sqlcmd_in() {
+  local tty="$1"
+  shift
+  compose_db exec $tty sqlserver sh -c \
+    'SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" exec /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -f 65001 "$@"' \
+    sh "$@"
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+driver_dir() { printf '%s/mounts/odbc-driver/%s' "$root" "$(printf '%s' "$1" | tr '/' '-')"; }
+
+# --- R・Python のイメージに対応する ODBC ドライバーを用意する（README.md「ODBC ドライバー一式」）---
+use_image() {
+  local var="$1" image platform image_path dir
+  image="$(printenv "$var" || true)"
+  [ -n "$image" ] || die "$var を .env に書いてください（./wb image <tarのパス> で読み込むと名前が出ます）。"
+  docker image inspect "$image" >/dev/null 2>&1 ||
+    die "イメージがありません: ${image}（./wb image <tarのパス> で読み込んでください）。"
+  platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")"
+  image_path="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^PATH=//p' | head -n 1)"
+  # Mac とコンテナの CPU が異なる場合があるため、ドライバーはイメージの構成に合わせる。
+  dir="$(driver_dir "$platform")"
+  if [ ! -f "$dir/etc/odbcinst.ini" ]; then
+    say "ODBC ドライバー一式（${platform}）がまだ無いので作ります。"
+    cmd_driver "$platform"
+  fi
+  export LAB_IMAGE="$image" LAB_PLATFORM="$platform" LAB_ODBC_DRIVER_MOUNT="$dir"
+  if [ -n "$image_path" ]; then export LAB_IMAGE_PATH="$image_path"; fi
+  ensure_network
+}
+
+# --- SQL Server を起動し、データベースが無ければ作る（README.md「SQL Server を起こす・止める」）---
+cmd_up() {
+  local supplied_password="${LAB_SQL_PASSWORD:-}"
+  need_eula
+  if [ -n "$supplied_password" ] && [ "${#supplied_password}" -lt 8 ]; then
+    die "LAB_SQL_PASSWORD は 8 文字以上にしてください（SQL Server の決まり）。"
+  fi
+  check_word LAB_SQL_DATABASE "$LAB_SQL_DATABASE"
+  check_word LAB_SQL_COLLATION "$LAB_SQL_COLLATION"
+  ensure_network
+  if ! docker image inspect "$db_image" >/dev/null 2>&1; then
+    say "SQL Server のイメージを作ります（初めてのときだけ）。"
+    compose_db build
+  fi
+  if [ -z "$supplied_password" ]; then
+    LAB_SQL_PASSWORD="$(compose_db run --rm --no-deps -T --entrypoint /bin/sh sqlserver -ec "$sql_password_script" sh load)" ||
+      die "SQL Server の接続設定を用意できませんでした。"
+    export LAB_SQL_PASSWORD
+  fi
+  compose_db up -d --wait
+  sqlcmd_in -T -b -v DB="$LAB_SQL_DATABASE" COLLATION="$LAB_SQL_COLLATION" -i /lab/sql/create-database.sql
+  # 明示されたパスワードは、SQL Server への接続が成功してから保存する。
+  if [ -n "$supplied_password" ]; then
+    compose_db exec -T sqlserver /bin/sh -ec "$sql_password_script" sh save
+  fi
+  say "SQL Server が動いています。GUI からは次で繋ぎます（README.md「GUI で接続する」）。"
+  say "  サーバー: 127.0.0.1,${LAB_SQL_PORT}  データベース: ${LAB_SQL_DATABASE}  ユーザー: sa  パスワードの確認: ./wb sql-password"
+  say "  暗号化: 必須  サーバー証明書を信頼する: はい（自己署名の証明書のため）"
+}
+
+cmd_down() {
+  compose_python down
+  compose_r down
+  compose_db down
+  say "止めました（データはボリューム ${db_volume} に残っています）。"
+}
+
+cmd_status() {
+  compose_db ps
+  compose_r ps
+  compose_python ps
+  if docker volume inspect "$db_volume" >/dev/null 2>&1; then
+    say "データのボリューム: ${db_volume}（あり）"
+  else
+    say "データのボリューム: ${db_volume}（まだ無い）"
+  fi
+}
+
+cmd_destroy() {
+  [ "${1:-}" = --yes ] || die "SQL Server のデータを消します（元に戻せません）。消すときは ./wb destroy --yes としてください。"
+  compose_python down
+  compose_r down
+  compose_db down -v
+  say "SQL Server のデータ（ボリューム ${db_volume}）を消しました。"
+}
+
+# --- sqlcmd で sql/ のファイルを実行する。指定が無ければ対話で開く（README.md「SQL のファイルを流す」）---
+cmd_sql() {
+  need_db
+  check_word LAB_SQL_DATABASE "$LAB_SQL_DATABASE"
+  if [ $# -eq 0 ]; then
+    sqlcmd_in "" -d "$LAB_SQL_DATABASE"
+    return
+  fi
+  [ $# -eq 1 ] || usage
+  local file="$1" full
+  [ -f "$file" ] || die "ファイルがありません: $file"
+  full="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
+  case "$full" in
+    "$root/sql/"*) ;;
+    *) die "sqlcmd で流せるのは sql/ の下のファイルだけです: $file" ;;
+  esac
+  sqlcmd_in -T -b -d "$LAB_SQL_DATABASE" -i "/workbench/sql/${full#"$root/sql/"}"
+}
+
+cmd_sample() {
+  need_db
+  compose_db exec -T sqlserver lab-load-fixture
+}
+
+cmd_image() {
+  [ $# -eq 1 ] || usage
+  local tar="$1" out name
+  [ -f "$tar" ] || die "ファイルがありません: $tar"
+  say "tar の SHA-256: $(sha256_of "$tar")"
+  out="$(docker image load -i "$tar")"
+  printf '%s\n' "$out"
+  name="$(printf '%s\n' "$out" | sed -n 's/^Loaded image: //p' | tail -n 1)"
+  [ -n "$name" ] || die "読み込んだイメージの名前が分かりませんでした。上の出力を見て、.env に書いてください。"
+  say "読み込みました: ${name}（$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$name")）"
+  say "R のイメージなら LAB_R_IMAGE=${name}、Python のイメージなら LAB_PYTHON_IMAGE=${name} を .env に書いてください。"
+}
+
+cmd_driver() {
+  [ $# -eq 1 ] || usage
+  case "$1" in
+    linux/amd64 | linux/arm64) ;;
+    *) die "プラットフォームは linux/arm64 か linux/amd64 にしてください: $1" ;;
+  esac
+  need_eula
+  LAB_ACCEPT_EULA=Y bash "$root/mounts/build-odbc-driver.sh" "$1" "$(driver_dir "$1")"
+}
+
+cmd_r() {
+  use_image LAB_R_IMAGE
+  if local_sql_server; then
+    db_running || say "SQL Server に接続するときは、./wb up の後に ./wb r を実行してください。"
+  fi
+  set_analysis_password
+  compose_r up -d --wait
+  say "RStudio Server: http://127.0.0.1:${LAB_RSTUDIO_PORT}"
+}
+
+cmd_python() {
+  use_image LAB_PYTHON_IMAGE
+  if local_sql_server; then
+    db_running || say "SQL Server に接続するときは、./wb up の後に ./wb python を実行してください。"
+  fi
+  set_analysis_password
+  compose_python up -d --wait
+  say "JupyterLab: http://127.0.0.1:${LAB_JUPYTER_PORT}/lab"
+}
+
+# --- 言語のイメージに Git が無い場合に、実行直前のホストの情報を渡す ---
+run_analysis() {
+  local compose="$1" interpreter="$2" service="$3" commit status dirty=
+  shift 3
+  commit="$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || true)"
+  if [ -n "$commit" ] && status="$(GIT_OPTIONAL_LOCKS=0 git -C "$root" status --porcelain 2>/dev/null)"; then
+    dirty=false
+    [ -z "$status" ] || dirty=true
+  fi
+  "$compose" run --rm --no-deps -e "WB_GIT_COMMIT=$commit" -e "WB_GIT_DIRTY=$dirty" \
+    --entrypoint "$interpreter" "$service" "$@"
+}
+
+cmd_r_run() {
+  [ $# -ge 1 ] || usage
+  if local_sql_server; then need_db; fi
+  set_analysis_password
+  use_image LAB_R_IMAGE
+  run_analysis compose_r Rscript rstudio "$@"
+}
+
+cmd_python_run() {
+  [ $# -ge 1 ] || usage
+  if local_sql_server; then need_db; fi
+  set_analysis_password
+  use_image LAB_PYTHON_IMAGE
+  run_analysis compose_python python3 jupyter "$@"
+}
+
+# --- Quarto の作業ファイルは _tmp/ に置き、完成した HTML は repro が保存する ---
+render_quarto() (
+  local image="$1" compose="$2" service="$3" runner="$4" script="$5" project_root="$6"
+  local project="${project_root##*/}" scratch container_tmp work
+  local_sql_server || die "Quarto の見本は作業台の SQL Server で実行してください。"
+  export LAB_SQL_DATABASE=WorkbenchQuarto LAB_ODBC_EXTRA=
+  need_db
+  set_analysis_password
+  use_image "$image"
+  work="$root/$project/notebooks/.quarto"
+  [ ! -e "$work" ] && [ ! -L "$work" ] || die "notebooks/.quarto があるため、描画を開始できません。"
+  mkdir -p "$root/_tmp"
+  scratch="$(mktemp -d "$root/_tmp/quarto.XXXXXX")"
+  container_tmp="${project_root%/*}/_tmp/${scratch##*/}"
+  cleanup() {
+    if [ -L "$work" ] && [[ "$(readlink "$work")" == "$container_tmp/"* ]]; then
+      rm -- "$work"
+    fi
+    rm -rf -- "$scratch"
+  }
+  trap cleanup EXIT
+  run_analysis "$compose" env "$service" "TMPDIR=$container_tmp" \
+    "JUPYTER_RUNTIME_DIR=$container_tmp/jupyter" "$runner" "$script" render notebooks/example-visits.qmd
+)
+
+[ $# -ge 1 ] || usage
+command -v docker >/dev/null 2>&1 || die "docker が見つかりません。Docker Desktop を起動してください。"
+action="$1"
+shift
+load_env
+set_defaults
+case "$action" in
+  up) [ $# -eq 0 ] || usage; cmd_up ;;
+  down) [ $# -eq 0 ] || usage; cmd_down ;;
+  status) [ $# -eq 0 ] || usage; cmd_status ;;
+  destroy) cmd_destroy "$@" ;;
+  sql) cmd_sql "$@" ;;
+  sql-password) [ $# -eq 0 ] || usage; need_db; active_sql_password ;;
+  sample) [ $# -eq 0 ] || usage; cmd_sample ;;
+  image) cmd_image "$@" ;;
+  driver) cmd_driver "$@" ;;
+  r) [ $# -eq 0 ] || usage; cmd_r ;;
+  python) [ $# -eq 0 ] || usage; cmd_python ;;
+  r-run) cmd_r_run "$@" ;;
+  python-run) cmd_python_run "$@" ;;
+  r-quarto)
+    [ $# -eq 0 ] || usage
+    render_quarto LAB_R_IMAGE compose_r rstudio Rscript tools/workbench-run.R \
+      /home/rstudio/sqlserver_workbench/sqlserver_workbench_r ;;
+  python-quarto)
+    [ $# -eq 0 ] || usage
+    render_quarto LAB_PYTHON_IMAGE compose_python jupyter python3 tools/workbench_run.py \
+      /home/lab/sqlserver_workbench/sqlserver_workbench_python ;;
+  help | -h | --help) usage ;;
+  *) say "知らない操作です: $action"; usage ;;
+esac

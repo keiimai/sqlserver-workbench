@@ -1,0 +1,48 @@
+# 作業台の SQL Server（GUI・sqlcmd・R・Python が共通で使う）。../wb up が起こす。
+# R と Python の環境とは、外部ネットワーク sqlserver-workbench でつながる（../wb が先に docker network create する）。
+name: sqlserver-workbench-db
+
+services:
+  sqlserver:
+    # SQL Server はこの作業台で作る（イメージが無ければ ../wb up が Dockerfile から作る。取りに行くのはベースの SQL Server だけ）
+    image: sqlserver-workbench-sqlserver:local
+    build:
+      context: "."  # 引用符で囲む（R の yaml は、囲まない . を数として読む）
+    pull_policy: never
+    platform: linux/amd64
+    environment:
+      # 起こすとき（../wb up）に、同意とパスワードを確かめる。止めるだけなら要らない
+      ACCEPT_EULA: ${LAB_ACCEPT_EULA:-}
+      MSSQL_SA_PASSWORD: ${LAB_SQL_PASSWORD:-}
+    ports:
+      # Mac の 127.0.0.1 だけで受ける（GUI はここへ繋ぐ。sqlserver-odbc-lab の 11434 と重ならない番号を既定にする）
+      - "127.0.0.1:${LAB_SQL_PORT:-11435}:1433"
+    volumes:
+      # データベースの中身は名前付きボリュームに残す（../wb down では消えない。消すのは ../wb destroy --yes だけ）
+      - sqlserver-workbench-data:/var/opt/mssql
+      # 見本のデータの SQL と、作業台の SQL・登録する CSV（sqlcmd と BULK INSERT が読む。どれも読み取りだけ）
+      - ./sql:/lab/sql:ro
+      - ../sql:/workbench/sql:ro
+      - ../data:/workbench/data:ro
+    networks:
+      workbench:
+        aliases: [sqlserver]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd
+          -S localhost -U sa -C -l 3 -b -Q 'SELECT 1' >/dev/null
+      interval: 5s
+      timeout: 8s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  sqlserver-workbench-data:
+    name: sqlserver-workbench-data
+
+networks:
+  workbench:
+    name: sqlserver-workbench
+    external: true

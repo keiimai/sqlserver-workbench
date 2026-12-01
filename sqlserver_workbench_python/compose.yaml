@@ -1,0 +1,75 @@
+# Python の環境（JupyterLab）。作業台の SQL Server（../sqlserver）とは、外部ネットワーク sqlserver-workbench でつながる。
+# ../wb python が起こし、../wb python-run がスクリプトを走らせる（sqlserver-odbc-lab の sqlserver_odbc_lab_python/compose.yaml と同じ形）。
+name: sqlserver-workbench-python
+
+services:
+  jupyter:
+    # Docker に登録済みのイメージを使う。
+    # ../wb が .env の LAB_PYTHON_IMAGE を LAB_IMAGE にし、プラットフォームを LAB_PLATFORM で渡す
+    image: ${LAB_IMAGE:-lab-image-not-selected}
+    pull_policy: never
+    platform: ${LAB_PLATFORM:-linux/arm64}
+    # JupyterLab の起動（スクリプトはイメージに焼かず、根から渡す）
+    command: ["sh", "/home/lab/sqlserver_workbench/sqlserver_workbench_python/tools/start-jupyter.sh"]
+    environment:
+      JUPYTER_TOKEN: ${LAB_JUPYTER_TOKEN:-}
+      # 接続先（既定は作業台の SQL Server。既にある SQL Server なら LAB_SQL_SERVER で渡す）
+      LAB_SQL_SERVER: ${LAB_SQL_SERVER:-tcp:sqlserver,1433}
+      LAB_SQL_DATABASE: ${LAB_SQL_DATABASE:-Workbench}
+      LAB_SQL_PASSWORD: ${LAB_SQL_PASSWORD:-}
+      # 接続の追加の設定。値を書かないので、起こすときに設定してあれば渡し、無ければコンテナでも設定しない
+      # （空の文字を入れると、接続の既定 ../contract/connection.yaml が効かなくなるため）
+      LAB_SQL_USER:
+      LAB_ODBC_DRIVER:
+      LAB_TRUST_SERVER_CERTIFICATE:
+      LAB_ODBC_EXTRA:
+      # ODBC ドライバー一式（../mounts/build-odbc-driver.sh が作る。../wb が LAB_ODBC_DRIVER_MOUNT・LAB_IMAGE_PATH を決める）
+      ODBCSYSINI: /opt/lab-odbc/etc
+      LD_LIBRARY_PATH: /opt/lab-odbc/lib
+      PATH: /opt/lab-odbc/bin:${LAB_IMAGE_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+      # import odbc・import workbench ができるように src/ を読み込み先に足す（../README.md「R と Python から使う」）
+      PYTHONPATH: /home/lab/sqlserver_workbench/sqlserver_workbench_python/src
+      PYTHONHASHSEED: "42"
+      PYTHONDONTWRITEBYTECODE: "1"
+      # 時刻帯とスレッド数は ../contract/runtime.yaml の決まり
+      TZ: Asia/Tokyo
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    ports:
+      # Mac の 127.0.0.1 だけで受ける（sqlserver-odbc-lab の 18888 と重ならない番号を既定にする）
+      - "127.0.0.1:${LAB_JUPYTER_PORT:-18889}:8888"
+    # JupyterLab が応答するまで待つ（../wb python が --wait で待つ。/api は認証なしで版を返す）
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/api', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    working_dir: /home/lab/sqlserver_workbench/sqlserver_workbench_python
+    volumes:
+      # リポジトリの根を丸ごと置き、このプロジェクトを作業フォルダにする（../contract・../sql・../data もそのまま読める）。
+      # .git は読み取りだけで重ねる（コンテナから Git を変えない）
+      - ..:/home/lab/sqlserver_workbench
+      - ../.git:/home/lab/sqlserver_workbench/.git:ro
+      # ODBC ドライバー一式を読み取りで差し込む（受け取ったイメージは変えない）
+      - type: bind
+        source: ${LAB_ODBC_DRIVER_MOUNT:-../mounts/odbc-driver/not-selected}/opt/microsoft
+        target: /opt/microsoft
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAB_ODBC_DRIVER_MOUNT:-../mounts/odbc-driver/not-selected}
+        target: /opt/lab-odbc
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - workbench
+
+networks:
+  workbench:
+    name: sqlserver-workbench
+    external: true

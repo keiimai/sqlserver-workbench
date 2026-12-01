@@ -1,0 +1,72 @@
+# R の環境（RStudio Server）。作業台の SQL Server（../sqlserver）とは、外部ネットワーク sqlserver-workbench でつながる。
+# ../wb r が起こし、../wb r-run がスクリプトを走らせる（sqlserver-odbc-lab の sqlserver_odbc_lab_r/compose.yaml と同じ形）。
+name: sqlserver-workbench-r
+
+services:
+  rstudio:
+    # Docker に登録済みのイメージを使う。
+    # ../wb が .env の LAB_R_IMAGE を LAB_IMAGE にし、プラットフォームを LAB_PLATFORM で渡す
+    image: ${LAB_IMAGE:-lab-image-not-selected}
+    pull_policy: never
+    platform: ${LAB_PLATFORM:-linux/arm64}
+    # パスワードの設定に応じて RStudio Server を起動する（スクリプトは根から渡す）
+    entrypoint: ["/bin/sh", "/home/rstudio/sqlserver_workbench/sqlserver_workbench_r/tools/rstudio-entrypoint.sh"]
+    command: ["/init"]
+    environment:
+      PASSWORD: ${LAB_RSTUDIO_PASSWORD:-}
+      # 接続先（既定は作業台の SQL Server。既にある SQL Server なら LAB_SQL_SERVER で渡す）
+      LAB_SQL_SERVER: ${LAB_SQL_SERVER:-tcp:sqlserver,1433}
+      LAB_SQL_DATABASE: ${LAB_SQL_DATABASE:-Workbench}
+      LAB_SQL_PASSWORD: ${LAB_SQL_PASSWORD:-}
+      # 接続の追加の設定。値を書かないので、起こすときに設定してあれば渡し、無ければコンテナでも設定しない
+      # （空の文字を入れると、接続の既定 ../contract/connection.yaml が効かなくなるため）
+      LAB_SQL_USER:
+      LAB_ODBC_DRIVER:
+      LAB_TRUST_SERVER_CERTIFICATE:
+      LAB_ODBC_EXTRA:
+      # ODBC ドライバー一式（../mounts/build-odbc-driver.sh が作る。../wb が LAB_ODBC_DRIVER_MOUNT・LAB_IMAGE_PATH を決める）
+      ODBCSYSINI: /opt/lab-odbc/etc
+      LD_LIBRARY_PATH: /opt/lab-odbc/lib
+      PATH: /opt/lab-odbc/bin:${LAB_IMAGE_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+      # 時刻帯とスレッド数は ../contract/runtime.yaml の決まり（rocker の TZ=Etc/UTC を上書きする）
+      TZ: Asia/Tokyo
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    ports:
+      # Mac の 127.0.0.1 だけで受ける（sqlserver-odbc-lab の 18787 と重ならない番号を既定にする）
+      - "127.0.0.1:${LAB_RSTUDIO_PORT:-18788}:8787"
+    # RStudio Server が応答するまで待つ（../wb r が --wait で待つ）
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8787/"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    working_dir: /home/rstudio/sqlserver_workbench/sqlserver_workbench_r
+    volumes:
+      # リポジトリの根を丸ごと置き、このプロジェクトを作業フォルダにする（../contract・../sql・../data もそのまま読める）。
+      # .git は読み取りだけで重ねる（コンテナから Git を変えない）
+      - ..:/home/rstudio/sqlserver_workbench
+      - ../.git:/home/rstudio/sqlserver_workbench/.git:ro
+      # ODBC ドライバー一式を読み取りで差し込む（受け取ったイメージは変えない）
+      - type: bind
+        source: ${LAB_ODBC_DRIVER_MOUNT:-../mounts/odbc-driver/not-selected}/opt/microsoft
+        target: /opt/microsoft
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LAB_ODBC_DRIVER_MOUNT:-../mounts/odbc-driver/not-selected}
+        target: /opt/lab-odbc
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - workbench
+
+networks:
+  workbench:
+    name: sqlserver-workbench
+    external: true

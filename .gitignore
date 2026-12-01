@@ -1,0 +1,26 @@
+# --- 作業台全体で Git に入れないもの（sqlserver_workbench_r/・sqlserver_workbench_python/ の中は、それぞれの .gitignore が決める）（README.md「構成」）---
+
+# --- 作業台が作り、R と Python のコンテナに差し込むもの（作り直せる。mounts/build-odbc-driver.sh が作る。Microsoft のドライバーを含む）---
+mounts/odbc-driver/
+
+# --- 登録する CSV（研究のデータは Git に入れない。見本の data/example/ だけを追う）---
+/data/*
+!/data/.gitkeep
+!/data/example/
+
+# --- 作業用の一時フォルダと、手元の秘密・キャッシュ ---
+_tmp/
+.env
+*.env
+.env.*
+!.env.example
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+
+# --- 手元のエディターの設定（人ごとに違うので追わない）---
+/.vscode/
+
+# --- 説明のページの元のファイル（Artifact）---
+artifact/

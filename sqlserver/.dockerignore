@@ -1,0 +1,5 @@
+# --- SQL Server のイメージを作るときに渡すのは、Dockerfile と見本を登録するスクリプトだけ（../README.md「SQL Server」）---
+# README・compose・sql/ は渡さない（sql/ は、実行時に compose.yaml が読み取りで差し込む）
+*
+!Dockerfile
+!load-fixture.sh

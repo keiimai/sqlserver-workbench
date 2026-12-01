@@ -1,0 +1,61 @@
+---
+title: "見本 CSV の登録と切り出し（Python）"
+jupyter: python3
+execute:
+  cache: false
+  daemon: false
+---
+
+見本の CSV を `WorkbenchQuarto` データベースの `dbo.example_visits` に登録し、2026 年 4 月 2 日以降の行を切り出します。再実行するたびにこの見本テーブルを作り直します。
+
+## 登録と切り出し
+
+```{python}
+#| label: register-extract
+#| output: false
+import csv
+import os
+
+from IPython.display import Markdown, display
+from odbc import odbc_settings
+from tools.workbench_run import run_command
+
+settings = odbc_settings()
+if (
+    settings["server"] != "tcp:sqlserver,1433"
+    or settings["database"] != "WorkbenchQuarto"
+    or not os.environ.get("REPRO_RUN_ID")
+):
+    raise RuntimeError("作業台のルートから ./wb python-quarto で実行してください。")
+
+run = run_command(
+    "register-extract",
+    [
+        "../data/example/example-visits.csv",
+        "dbo.example_visits",
+        "../sql/extract/example-visits-by-ward.sql",
+        "outputs/extracts/visits-by-ward.csv",
+        "../sql/register/example-visits-create.sql",
+    ],
+    document="notebooks/example-visits.qmd",
+)
+```
+
+## 切り出し結果
+
+```{python}
+#| label: result
+#| echo: false
+csv_path = run.artifacts[0]
+with csv_path.open(encoding="utf-8-sig", newline="") as source:
+    reader = csv.reader(source)
+    header = next(reader)
+    rows = list(reader)
+
+display(Markdown(
+    f"登録 **{run.ledger['registered_rows']} 行**、切り出し **{len(rows)} 行**。\n\n"
+    f"実行 ID は `{run.run_id}`、CSV の保存先は `{csv_path}` です。"
+))
+table = [header, ["---"] * len(header), *rows]
+display(Markdown("\n".join("| " + " | ".join(row) + " |" for row in table)))
+```

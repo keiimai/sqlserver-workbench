@@ -1,0 +1,24 @@
+# --- 引用の情報（README.md「引用・ライセンス」）---
+
+cff-version: 1.2.0
+title: "SQL Server Workbench"
+message: "この作業台を使った成果を公表する際は、下記の情報で引用してください。"
+type: software
+authors:
+  - family-names: "Imai"
+    given-names: "Kei"
+    email: "keiimai1220@gmail.com"
+    affiliation: "The University of Tokyo, Japan"
+abstract: >-
+  手元の Docker で SQL Server を立ち上げ、データベースへの登録と切り出しを行う作業台。
+  繋ぎ方は、GUI（VS Code の SQL Server 拡張・DBeaver）、SQL Server のコンテナの中の sqlcmd、R と Python（ODBC）の 3 通り。
+  SQL Server のイメージ・ODBC ドライバー一式の作り方・R と Python の接続のコードと CSV の書き方は、SQL Server ODBC Lab（sqlserver-odbc-lab）のものをそのまま使う。
+license: MIT
+version: 0.1.0
+date-released: "2026-11-28"
+keywords:
+  - reproducible research
+  - SQL Server
+  - ODBC
+  - R
+  - Python

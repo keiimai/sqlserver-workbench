@@ -1,0 +1,53 @@
+---
+title: "見本 CSV の登録と切り出し（R）"
+engine: knitr
+execute:
+  cache: false
+---
+
+見本の CSV を `WorkbenchQuarto` データベースの `dbo.example_visits` に登録し、2026 年 4 月 2 日以降の行を切り出します。再実行するたびにこの見本テーブルを作り直します。
+
+```{r}
+#| label: setup
+#| include: false
+root <- normalizePath(if (file.exists("R/repro.R")) "." else "..")
+knitr::opts_knit$set(root.dir = root)
+```
+
+## 登録と切り出し
+
+```{r}
+#| label: register-extract
+#| output: false
+source("tools/workbench-run.R", encoding = "UTF-8")
+settings <- odbc_settings()
+if (settings$server != "tcp:sqlserver,1433" || settings$database != "WorkbenchQuarto" ||
+    !nzchar(Sys.getenv("REPRO_RUN_ID"))) {
+  stop("作業台のルートから ./wb r-quarto で実行してください。", call. = FALSE)
+}
+
+run <- workbench_run_command(
+  "register-extract", c(
+    "../data/example/example-visits.csv",
+    "dbo.example_visits",
+    "../sql/extract/example-visits-by-ward.sql",
+    "outputs/extracts/visits-by-ward.csv",
+    "../sql/register/example-visits-create.sql"
+  ),
+  document = "notebooks/example-visits.qmd"
+)
+```
+
+## 切り出し結果
+
+```{r}
+#| label: result
+#| echo: false
+#| output: asis
+csv_path <- run$artifacts[[1L]]
+visits <- read.csv(csv_path, fileEncoding = "UTF-8-BOM", colClasses = "character",
+                   na.strings = NULL)
+cat(sprintf("登録 **%d 行**、切り出し **%d 行**。\n\n", run$ledger$registered_rows, nrow(visits)))
+cat(sprintf("実行 ID は `%s`、CSV の保存先は `%s` です。\n\n", run$run_id, csv_path))
+print(knitr::kable(visits))
+```
